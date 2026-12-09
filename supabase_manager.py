@@ -53,6 +53,24 @@ def _row_scalar(row):
 # Mismo centinela que la política RLS cuando el GUC no está definido.
 RLS_DENY_COMPANY_ID = "00000000-0000-0000-0000-000000000000"
 
+# Expresión SQL para datos_generales sin dataUri (reducción de egress)
+_DG_SIN_DATAURI_SQL = "(datos_generales #- '{imagenReferencia,dataUri}')"
+# Llaves conocidas de datos_generales para listados (sin imagenReferencia)
+_DG_KEYS_LISTADO = ("proyecto","cliente","vendedor","numeroCotizacion","revision","contacto","atencionA","condiciones","textoIntroductorio","actualizacionRevision","comentariosInternos","fecha","tipo","imageDebug","validez")
+# Sub-llaves de imagenReferencia que se conservan en listados
+_IMG_REF_KEYS_LISTADO = ("url","nombre","mime_type","tamano_bytes")
+
+def _sin_datauri(datos_generales):
+    """Devuelve datos_generales sin dataUri en imagenReferencia si existe."""
+    if not isinstance(datos_generales, dict):
+        return datos_generales
+    img_ref = datos_generales.get("imagenReferencia")
+    if not isinstance(img_ref, dict):
+        return datos_generales
+    copia = dict(datos_generales)
+    copia["imagenReferencia"] = {k: v for k, v in img_ref.items() if k != "dataUri"}
+    return copia
+
 
 def _company_ids_iguales(a, b) -> bool:
     """True solo si ambos ids existen y son el mismo tenant."""
@@ -522,7 +540,7 @@ class SupabaseManager:
                 raise Exception("SDK de Supabase no disponible")
             
             # Contar cotizaciones
-            response = self.supabase_client.table('cotizaciones').select('*', count='exact').execute()
+            response = self.supabase_client.table('cotizaciones').select('id', count='exact', head=True).execute()
             total_cotizaciones = response.count
             
             print(f"[SDK_REST] Estadísticas obtenidas: {total_cotizaciones} cotizaciones")
@@ -1226,16 +1244,20 @@ class SupabaseManager:
             return {"success": False, "error": error_msg}
     
     def buscar_cotizaciones(self, query: str, page: int = 1, per_page: int = 20,
-                            company_id: str = None) -> Dict:
+                            company_id: str = None, incluir_imagen: bool = False) -> Dict:
         """
         Buscar cotizaciones con paginación y filtro por compañía.
         """
         try:
+            # Normalizar paginación
+            page = max(1, int(page or 1))
+            per_page = max(1, int(per_page or 20))
+
             # SISTEMA HÍBRIDO TRIPLE LAYER:
             # 1. Intentar PostgreSQL directo (más rápido)
             if not self.modo_offline:
                 try:
-                    return self._buscar_cotizaciones_supabase(query, page, per_page, company_id)
+                    return self._buscar_cotizaciones_supabase(query, page, per_page, company_id, incluir_imagen=incluir_imagen)
                 except Exception as pg_error:
                     print(f"[POSTGRES] Error en búsqueda: {safe_str(pg_error)}")
                     print("[POSTGRES] Intentando fallback a SDK REST...")
@@ -1243,28 +1265,59 @@ class SupabaseManager:
             # 2. Fallback a SDK REST (estable)
             if self.supabase_client:
                 try:
-                    return self._buscar_cotizaciones_sdk(query, page, per_page, company_id)
+                    return self._buscar_cotizaciones_sdk(query, page, per_page, company_id, incluir_imagen=incluir_imagen)
                 except Exception as sdk_error:
                     print(f"[SDK_REST] Error en búsqueda: {safe_str(sdk_error)}")
                     print("[SDK_REST] Fallback a modo offline")
 
             # 3. Último recurso: JSON offline
-            return self._buscar_cotizaciones_offline(query, page, per_page, company_id)
+            return self._buscar_cotizaciones_offline(query, page, per_page, company_id, incluir_imagen=incluir_imagen)
 
         except Exception as e:
             error_msg = safe_str(e)
             print(f"[BUSCAR] Error general: {error_msg}")
             return {"error": error_msg}
     
+    def _select_listado_sdk(self) -> str:
+        """Select para listados sin dataUri usando aliases jsonb de PostgREST."""
+        cols = "id,numero_cotizacion,items,revision,fecha_creacion,timestamp,usuario,observaciones,company_id"
+        for k in _DG_KEYS_LISTADO:
+            cols += f",dg_{k}:datos_generales->{k}"
+        for sub in _IMG_REF_KEYS_LISTADO:
+            if sub == "tamano_bytes":
+                cols += f",dg_img_{sub}:datos_generales->imagenReferencia->{sub}"
+            else:
+                cols += f",dg_img_{sub}:datos_generales->imagenReferencia->>{sub}"
+        return cols
+
+    def _reconstruir_datos_generales_listado(self, row) -> Dict:
+        """Reconstruye datos_generales desde columnas alias de PostgREST."""
+        dg = {}
+        for k in _DG_KEYS_LISTADO:
+            v = row.get(f"dg_{k}")
+            if v is not None:
+                dg[k] = v
+        img = {}
+        for sub in _IMG_REF_KEYS_LISTADO:
+            v = row.get(f"dg_img_{sub}")
+            if v is not None:
+                img[sub] = v
+        if img:
+            dg["imagenReferencia"] = img
+        return dg
+
     def _buscar_cotizaciones_sdk(self, query: str, page: int, per_page: int,
-                                  company_id: str = None) -> Dict:
+                                   company_id: str = None, incluir_imagen: bool = False) -> Dict:
         """Buscar cotizaciones usando Supabase SDK REST"""
         try:
             if not self.supabase_client:
                 raise Exception("SDK de Supabase no disponible")
 
             # Construir query base
-            base_query = self.supabase_client.table('cotizaciones').select('*')
+            if incluir_imagen:
+                base_query = self.supabase_client.table('cotizaciones').select('*')
+            else:
+                base_query = self.supabase_client.table('cotizaciones').select(self._select_listado_sdk())
 
             # Filtrar por compañía (siempre que se provea)
             if company_id:
@@ -1272,7 +1325,8 @@ class SupabaseManager:
 
             # Aplicar filtros si hay query
             if query and query.strip():
-                filtered_query = base_query.or_(f'numero_cotizacion.ilike.%{query}%,datos_generales->>cliente.ilike.%{query}%,datos_generales->>vendedor.ilike.%{query}%,datos_generales->>proyecto.ilike.%{query}%')
+                or_filter = f'numero_cotizacion.ilike.%{query}%,datos_generales->>cliente.ilike.%{query}%,datos_generales->>vendedor.ilike.%{query}%,datos_generales->>proyecto.ilike.%{query}%'
+                filtered_query = base_query.or_(or_filter)
             else:
                 filtered_query = base_query
             
@@ -1287,21 +1341,28 @@ class SupabaseManager:
             resultados_raw = response.data
             
             # Obtener total count (requiere query separada)
+            count_base = self.supabase_client.table('cotizaciones').select('id', count='exact', head=True)
+            if company_id:
+                count_base = count_base.eq('company_id', company_id)
             if query and query.strip():
-                count_query = self.supabase_client.table('cotizaciones').select('*', count='exact').or_(f'numero_cotizacion.ilike.%{query}%,datos_generales->>cliente.ilike.%{query}%,datos_generales->>vendedor.ilike.%{query}%,datos_generales->>proyecto.ilike.%{query}%')
+                count_query = count_base.or_(or_filter)
             else:
-                count_query = self.supabase_client.table('cotizaciones').select('*', count='exact')
+                count_query = count_base
             
             count_response = count_query.execute()
-            total = count_response.count
+            total = int(count_response.count or 0)
             
             # Convertir a formato compatible con PostgreSQL response
             cotizaciones = []
             for row in resultados_raw:
+                if incluir_imagen:
+                    datos_generales = row.get('datos_generales', {})
+                else:
+                    datos_generales = self._reconstruir_datos_generales_listado(row)
                 cotizacion = {
                     "_id": str(row['id']),
                     "numeroCotizacion": row['numero_cotizacion'],
-                    "datosGenerales": row['datos_generales'],
+                    "datosGenerales": datos_generales,
                     "items": row['items'],
                     "revision": row['revision'],
                     "fechaCreacion": row['fecha_creacion'],
@@ -1331,7 +1392,7 @@ class SupabaseManager:
             raise e
 
     def _buscar_cotizaciones_supabase(self, query: str, page: int, per_page: int,
-                                       company_id: str = None) -> Dict:
+                                        company_id: str = None, incluir_imagen: bool = False) -> Dict:
         """Buscar cotizaciones en Supabase PostgreSQL con filtro de compañía."""
         try:
             cursor = self.pg_connection.cursor()
@@ -1343,11 +1404,14 @@ class SupabaseManager:
                 company_filter = " AND company_id = %s"
                 company_params = (company_id,)
 
+            # Expresión para datos_generales (sin dataUri si no se incluye imagen)
+            dg_expr = "datos_generales" if incluir_imagen else _DG_SIN_DATAURI_SQL
+
             # Construir query de búsqueda
             if not query:
                 count_query = f"SELECT COUNT(*) as total FROM cotizaciones WHERE 1=1{company_filter};"
                 search_query = f"""
-                    SELECT id, numero_cotizacion, datos_generales, items,
+                    SELECT id, numero_cotizacion, {dg_expr} AS datos_generales, items,
                            revision, fecha_creacion, timestamp, usuario, observaciones,
                            company_id
                     FROM cotizaciones WHERE 1=1{company_filter}
@@ -1372,7 +1436,7 @@ class SupabaseManager:
                     WHERE {search_conditions}{company_filter};
                 """
                 search_query = f"""
-                    SELECT id, numero_cotizacion, datos_generales, items,
+                    SELECT id, numero_cotizacion, {dg_expr} AS datos_generales, items,
                            revision, fecha_creacion, timestamp, usuario, observaciones,
                            company_id
                     FROM cotizaciones
@@ -1427,9 +1491,9 @@ class SupabaseManager:
             error_msg = safe_str(e)
             print(f"[SUPABASE] Error en búsqueda: {error_msg}")
             raise e
-    
+
     def _buscar_cotizaciones_offline(self, query: str, page: int, per_page: int,
-                                      company_id: str = None) -> Dict:
+                                      company_id: str = None, incluir_imagen: bool = False) -> Dict:
         """Buscar cotizaciones en JSON offline"""
         try:
             print(f"[OFFLINE] Iniciando busqueda offline con query: '{query}'")
@@ -1483,6 +1547,13 @@ class SupabaseManager:
             start = (page - 1) * per_page
             end = start + per_page
             resultados_pagina = resultados[start:end]
+
+            # Sin imagen completa: quitar dataUri (copias, no muta el JSON cargado)
+            if not incluir_imagen:
+                resultados_pagina = [
+                    {**cot, "datosGenerales": _sin_datauri(cot.get("datosGenerales", {}))}
+                    for cot in resultados_pagina
+                ]
             
             total_pages = (total + per_page - 1) // per_page
             

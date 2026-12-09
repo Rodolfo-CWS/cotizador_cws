@@ -6275,7 +6275,7 @@ def stats_sistema():
             try:
                 if hasattr(db_manager, 'supabase_client') and db_manager.supabase_client:
                     try:
-                        resp_q = db_manager.supabase_client.table('cotizaciones').select('datosGenerales, company_id')
+                        resp_q = db_manager.supabase_client.table('cotizaciones').select('cliente:datos_generales->>cliente,vendedor:datos_generales->>vendedor,company_id')
                         if session.get("company_id"):
                             resp_q = resp_q.eq('company_id', session.get("company_id"))
                         resp = resp_q.execute()
@@ -6283,11 +6283,10 @@ def stats_sistema():
                             clientes_set = set()
                             vendedores_set = set()
                             for row in resp.data:
-                                dg = row.get('datosGenerales', {})
-                                if dg.get('cliente'):
-                                    clientes_set.add(dg['cliente'])
-                                if dg.get('vendedor'):
-                                    vendedores_set.add(dg['vendedor'])
+                                if row.get('cliente'):
+                                    clientes_set.add(row['cliente'])
+                                if row.get('vendedor'):
+                                    vendedores_set.add(row['vendedor'])
                             clientes_unicos = len(clientes_set)
                             vendedores_unicos = len(vendedores_set)
                     except Exception:
